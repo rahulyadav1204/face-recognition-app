@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Facial Attendance System Prototype</title>
+    <!-- We'll use Tailwind CSS for a clean, modern layout -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!--
+    This is the magic! We're loading the face-api.js library.
+    This library gives us pre-trained models for face detection and recognition.
+    -->
+    <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+    <style>
+        /* Simple styling for the Inter font */
+        body {
+            font-family: 'Inter', sans-serif;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            background-color: #f3f4f6;
+        }
+        /* This is to overlay the canvas on top of the video */
+        .video-container {
+            position: relative;
+            width: 640px;
+            height: 480px;
+            border-radius: 0.5rem;
+            overflow: hidden;
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+        }
+        video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+        }
+    </style>
+</head>
+<body class="bg-gray-100">
+
+    <div class="container mx-auto p-4 max-w-4xl">
+        <div class="bg-white p-6 md:p-8 rounded-lg shadow-xl">
+            <h1 class="text-3xl font-bold text-center text-gray-800 mb-2">
+                Facial Attendance System
+            </h1>
+            <p class="text-center text-gray-600 mb-6" id="status-message">
+                Loading AI Models... Please Wait.
+            </p>
+
+            <!-- Main content area -->
+            <div class="flex flex-col md:flex-row gap-6">
+                <!-- Left Column: Video Feed and Controls -->
+                <div class="flex-1">
+                    <div class="video-container mx-auto bg-gray-900">
+                        <video id="video" width="640" height="480" autoplay muted></video>
+                        <!-- This canvas is used to draw the face boxes -->
+                        <canvas id="canvas"></canvas>
+                    </div>
+                    <div class="mt-4 flex flex-col sm:flex-row gap-2">
+                        <button id="start-scan-btn" class="flex-1 bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-lg transition-colors duration-200" disabled>
+                            Start Attendance Scan
+                        </button>
+                        <button id="stop-scan-btn" class="flex-1 bg-gray-400 hover:bg-gray-500 text-white font-bold py-2 px-4 rounded-lg transition-colors duration-200">
+                            Stop Scan
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Right Column: Registration and Status -->
+                <div class="w-full md:w-1/3">
+                    <div class="bg-gray-50 p-4 rounded-lg shadow-inner">
+                        <h2 class="text-xl font-semibold text-gray-700 mb-3">Register New Student</h2>
+                        <input type="text" id="name-input" placeholder="Enter Student Name" class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 mb-3">
+                        <button id="register-btn" class="w-full bg-green-500 hover:bg-green-600 text-white font-bold py-2 px-4 rounded-lg transition-colors duration-200" disabled>
+                            Register Face
+                        </button>
+                    </div>
+
+                    <div class="mt-4 bg-gray-50 p-4 rounded-lg shadow-inner">
+                        <h2 class="text-xl font-semibold text-gray-700 mb-3">Attendance Log</h2>
+                        <div id="attendance-log" class="h-48 overflow-y-auto text-sm text-gray-600 space-y-2">
+                            <p class="italic">Awaiting scans...</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const statusMessage = document.getElementById('status-message');
+        const startScanBtn = document.getElementById('start-scan-btn');
+        const stopScanBtn = document.getElementById('stop-scan-btn');
+        const registerBtn = document.getElementById('register-btn');
+        const nameInput = document.getElementById('name-input');
+        const attendanceLog = document.getElementById('attendance-log');
+
+        // This is where we'll store the face data for registered students
+        // In a real app, this would come from a database.
+        let registeredFaceDescriptors = [];
+        let faceMatcher = null;
+        let scanInterval = null;
+
+        // --- 1. LOAD THE AI MODELS ---
+        // This is the most important part. We need to load the models
+        // that face-api.js uses to detect and recognize faces.
+        async function loadModels() {
+            // The models are hosted on a CDN (Content Delivery Network)
+            // OLD URL was causing a 404 error:
+            // const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/models';
+            
+            // NEW URL: Using the models from the original library author's GitHub page. This should resolve the 404.
+            const MODEL_URL = 'https://justadudewhohacks.github.io/face-api.js/models';
+            
+            try {
+                // We're loading several models:
+                // tinyFaceDetector: Fast face detection
+                // faceLandmark68Net: Detects 68 points on the face (eyes, nose, etc.)
+                // faceRecognitionNet: Generates the unique face "descriptor" (a 128-number array)
+                await Promise.all([
+                    faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+                    faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+                    faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+                ]);
+                statusMessage.textContent = 'Models loaded! Starting webcam...';
+                startWebcam();
+            } catch (error) {
+                console.error('Error loading models:', error);
+                statusMessage.textContent = 'Error loading AI models. Please refresh.';
+            }
+        }
+
+        // --- 2. START THE WEBCAM ---
+        async function startWebcam() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: {} });
+                video.srcObject = stream;
+                statusMessage.textContent = 'Webcam active. Ready to register or scan.';
+                // Enable the buttons now that everything is ready
+                registerBtn.disabled = false;
+                startScanBtn.disabled = false;
+            } catch (err) {
+                console.error('Error starting webcam:', err);
+                statusMessage.textContent = 'Could not access webcam.';
+            }
+        }
+        
+        // Add event listener to start video playback once it's ready
+        video.addEventListener('play', () => {
+            // Set canvas size to match video
+            const displaySize = { width: video.width, height: video.height };
+            faceapi.matchDimensions(canvas, displaySize);
+        });
+
+        // --- 3. REGISTER A NEW FACE ---
+        registerBtn.addEventListener('click', async () => {
+            const name = nameInput.value.trim();
+            if (name === '') {
+                alert('Please enter a name.');
+                return;
+            }
+
+            statusMessage.textContent = `Scanning for ${name}... Look at the camera.`;
+
+            // Detect a single face
+            const detection = await faceapi.detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
+                .withFaceLandmarks()
+                .withFaceDescriptor();
+
+            if (!detection) {
+                statusMessage.textContent = 'No face detected. Please try again.';
+                return;
+            }
+
+            // We got a face! Create a LabeledFaceDescriptors object
+            // This links the name (label) to the face descriptor (the 128 numbers)
+            const labeledDescriptor = new faceapi.LabeledFaceDescriptors(name, [detection.descriptor]);
+            
+            // Add it to our "database"
+            registeredFaceDescriptors.push(labeledDescriptor);
+            
+            // Update the FaceMatcher
+            // The FaceMatcher is what compares new faces to the registered ones
+            if (registeredFaceDescriptors.length > 0) {
+                 faceMatcher = new faceapi.FaceMatcher(registeredFaceDescriptors);
+            }
+
+            statusMessage.textContent = `Face registered for ${name}!`;
+            logMessage(`Registered: ${name}`);
+            nameInput.value = '';
+        });
+
+        // --- 4. START THE ATTENDANCE SCAN ---
+        startScanBtn.addEventListener('click', () => {
+            if (!faceMatcher) {
+                alert('Please register at least one face before scanning.');
+                return;
+            }
+
+            statusMessage.textContent = 'Scanning for attendance...';
+            logMessage('Scan started.');
+            startScanBtn.disabled = true;
+            stopScanBtn.disabled = false;
+            registerBtn.disabled = true; // Disable registering while scanning
+
+            // Run the scan every 1 second (1000ms)
+            scanInterval = setInterval(async () => {
+                const displaySize = { width: video.width, height: video.height };
+                canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+
+                // Detect all faces in the video
+                const detections = await faceapi.detectAllFaces(video, new faceapi.TinyFaceDetectorOptions())
+                    .withFaceLandmarks()
+                    .withFaceDescriptors();
+                
+                // Resize results to match video size
+                const resizedDetections = faceapi.resizeResults(detections, displaySize);
+
+                for (const detection of resizedDetections) {
+                    // For each face, find the best match from our registered faces
+                    const bestMatch = faceMatcher.findBestMatch(detection.descriptor);
+                    
+                    // Draw a box around the face
+                    const box = detection.detection.box;
+                    let label = bestMatch.toString();
+                    let color = 'red';
+
+                    if (bestMatch.label !== 'unknown') {
+                        label = bestMatch.label;
+                        color = 'green';
+                        // SIMULATION: Mark attendance
+                        markAttendance(bestMatch.label);
+                    }
+                    
+                    const drawBox = new faceapi.draw.DrawBox(box, { label, boxColor: color });
+                    drawBox.draw(canvas);
+                }
+
+            }, 1000); // Scan every second
+        });
+
+        // --- 5. STOP THE ATTENDANCE SCAN ---
+        stopScanBtn.addEventListener('click', () => {
+            if (scanInterval) {
+                clearInterval(scanInterval);
+                scanInterval = null;
+            }
+            canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+            statusMessage.textContent = 'Scan stopped. Ready.';
+            logMessage('Scan stopped.');
+            startScanBtn.disabled = false;
+            stopScanBtn.disabled = true;
+            registerBtn.disabled = false;
+        });
+
+        // --- UTILITY FUNCTIONS ---
+
+        // This Map is to prevent spamming the log
+        const attendanceSet = new Set();
+        
+        function markAttendance(name) {
+            // Only log attendance once per "session" (i.e., since the page loaded)
+            // In a real app, you'd check against a daily attendance record in your DB
+            if (!attendanceSet.has(name)) {
+                attendanceSet.add(name);
+                logMessage(`ATTENDANCE MARKED: ${name}`);
+                
+                // --- THIS IS WHERE YOU WOULD CALL YOUR ERP API ---
+                // e.g., fetch('/api/mark-attendance', {
+                //   method: 'POST',
+                //   body: JSON.stringify({ studentName: name, timestamp: new Date() })
+                // });
+                // --------------------------------------------------
+            }
+        }
+
+        function logMessage(message) {
+            const p = document.createElement('p');
+            const time = new Date().toLocaleTimeString();
+            p.textContent = `[${time}] ${message}`;
+            
+            // Clear the "Awaiting scans..." message
+            if (attendanceLog.querySelector('.italic')) {
+                attendanceLog.innerHTML = '';
+            }
+
+            attendanceLog.prepend(p);
+        }
+
+        // --- START THE APP ---
+        loadModels();
+
+    </script>
+</body>
+</html>

@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Facial Attendance - Cloud Database</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Face API for recognition -->
+    <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+
+    <!-- Firebase SDKs -->
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore-compat.js"></script>
+
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #f3f4f6; }
+        .video-container {
+            position: relative;
+            width: 640px;
+            height: 480px;
+            border-radius: 0.5rem;
+            overflow: hidden;
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1);
+            background: #000;
+        }
+        video { width: 100%; height: 100%; object-fit: cover; }
+        canvas { position: absolute; top: 0; left: 0; }
+        /* Loader animation */
+        .loader {
+            border: 4px solid #f3f3f3;
+            border-top: 4px solid #3498db;
+            border-radius: 50%;
+            width: 30px;
+            height: 30px;
+            animation: spin 2s linear infinite;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col items-center justify-center p-4">
+
+    <div class="bg-white p-6 rounded-xl shadow-2xl max-w-6xl w-full">
+        <header class="mb-6 flex justify-between items-center border-b pb-4">
+            <div>
+                <h1 class="text-3xl font-bold text-gray-800">Smart Attendance System</h1>
+                <p class="text-gray-500 text-sm">Connected to Cloud Database</p>
+            </div>
+            <div id="connection-status" class="flex items-center gap-2 text-sm text-yellow-600 font-medium">
+                <div class="loader" id="status-loader"></div>
+                <span id="status-text">Initializing System...</span>
+            </div>
+        </header>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+            <!-- LEFT: Camera & Controls -->
+            <div class="lg:col-span-2 flex flex-col gap-4">
+                <div class="video-container mx-auto w-full max-w-[640px]">
+                    <video id="video" autoplay muted playsinline></video>
+                    <canvas id="canvas"></canvas>
+                </div>
+                
+                <div class="flex gap-3">
+                    <button id="start-scan-btn" disabled class="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-lg shadow transition disabled:opacity-50 disabled:cursor-not-allowed">
+                        Start Attendance Scan
+                    </button>
+                    <button id="stop-scan-btn" disabled class="flex-1 bg-gray-500 hover:bg-gray-600 text-white font-bold py-3 rounded-lg shadow transition disabled:opacity-50 disabled:cursor-not-allowed">
+                        Stop Scan
+                    </button>
+                </div>
+            </div>
+
+            <!-- RIGHT: Database & Logs -->
+            <div class="flex flex-col gap-6">
+                
+                <!-- Registration Box -->
+                <div class="bg-gray-50 p-5 rounded-lg border border-gray-200 shadow-sm">
+                    <h2 class="text-lg font-bold text-gray-700 mb-3 flex items-center gap-2">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18 9v3m0 0v3m0-3h3m-3 0h-3m-2-5a4 4 0 11-8 0 4 4 0 018 0zM3 20a6 6 0 0112 0v1H3v-1z"></path></svg>
+                        New Student Registration
+                    </h2>
+                    <div class="space-y-3">
+                        <input type="text" id="name-input" placeholder="Enter Full Name" class="w-full px-4 py-2 border rounded focus:ring-2 focus:ring-blue-500 outline-none">
+                        <button id="register-btn" disabled class="w-full bg-green-600 hover:bg-green-700 text-white font-semibold py-2 rounded transition disabled:opacity-50">
+                            Capture Face & Save to DB
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Database Status -->
+                <div class="bg-blue-50 p-4 rounded-lg border border-blue-100 text-blue-800 text-sm">
+                    <p class="font-bold">Database Statistics:</p>
+                    <p>Total Students Registered: <span id="student-count" class="font-mono text-lg font-bold">0</span></p>
+                </div>
+
+                <!-- Live Logs -->
+                <div class="flex-1 bg-gray-900 rounded-lg p-4 text-green-400 font-mono text-xs overflow-hidden flex flex-col">
+                    <div class="font-bold border-b border-gray-700 pb-2 mb-2">System Logs</div>
+                    <div id="logs" class="overflow-y-auto flex-1 space-y-1 h-32">
+                        <!-- Logs go here -->
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- 1. CONFIGURATION & VARIABLES ---
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const statusText = document.getElementById('status-text');
+        const statusLoader = document.getElementById('status-loader');
+        const startScanBtn = document.getElementById('start-scan-btn');
+        const stopScanBtn = document.getElementById('stop-scan-btn');
+        const registerBtn = document.getElementById('register-btn');
+        const nameInput = document.getElementById('name-input');
+        const logsContainer = document.getElementById('logs');
+        const studentCountEl = document.getElementById('student-count');
+
+        let faceMatcher = null;
+        let scanInterval = null;
+        let modelsLoaded = false;
+        let dbReady = false;
+        
+        // This array holds the loaded data from Firestore
+        let loadedLabeledDescriptors = [];
+
+        // --- 2. FIREBASE SETUP ---
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app';
+        
+        firebase.initializeApp(firebaseConfig);
+        const auth = firebase.auth();
+        const db = firebase.firestore();
+
+        // --- 3. LOGGING UTILITY ---
+        function log(msg, type = 'info') {
+            const div = document.createElement('div');
+            const time = new Date().toLocaleTimeString('en-US', {hour12: false});
+            div.textContent = `[${time}] ${msg}`;
+            if (type === 'error') div.style.color = '#ef4444';
+            if (type === 'success') div.style.color = '#34d399';
+            logsContainer.prepend(div);
+        }
+
+        // --- 4. INITIALIZATION SEQUENCE ---
+        async function initSystem() {
+            log('System starting...');
+            
+            // Step A: Load AI Models
+            try {
+                // Using the reliable GitHub pages URL for models
+                const MODEL_URL = 'https://justadudewhohacks.github.io/face-api.js/models';
+                await Promise.all([
+                    faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+                    faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+                    faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+                ]);
+                modelsLoaded = true;
+                log('AI Models Loaded Successfully.', 'success');
+            } catch (e) {
+                log('Failed to load AI models. Refresh page.', 'error');
+                console.error(e);
+                statusText.textContent = "AI Error";
+                statusLoader.style.display = 'none';
+                return;
+            }
+
+            // Step B: Authenticate with Firebase
+            auth.onAuthStateChanged(async (user) => {
+                if (user) {
+                    log(`Database connected. User ID: ${user.uid.slice(0, 6)}...`, 'success');
+                    setupRealtimeListener(user.uid);
+                    startWebcam();
+                } else {
+                    log('Authenticating with database...');
+                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                        await auth.signInWithCustomToken(__initial_auth_token);
+                    } else {
+                        await auth.signInAnonymously();
+                    }
+                }
+            });
+        }
+
+        // --- 5. REALTIME DATABASE LISTENER ---
+        // This automatically runs whenever data changes in the database
+        function setupRealtimeListener(userId) {
+            const studentsRef = db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('students');
+
+            studentsRef.onSnapshot((snapshot) => {
+                const count = snapshot.size;
+                studentCountEl.textContent = count;
+                
+                if (count === 0) {
+                    log('Database empty. Please register students.');
+                    loadedLabeledDescriptors = [];
+                    faceMatcher = null;
+                } else {
+                    // Convert DB data back to face-api format
+                    loadedLabeledDescriptors = [];
+                    snapshot.forEach(doc => {
+                        const data = doc.data();
+                        // Reconstruct Float32Array from the regular array stored in DB
+                        const descriptor = new Float32Array(data.descriptor);
+                        const labeledDescriptor = new faceapi.LabeledFaceDescriptors(data.name, [descriptor]);
+                        loadedLabeledDescriptors.push(labeledDescriptor);
+                    });
+                    
+                    // Rebuild the matcher with new data
+                    faceMatcher = new faceapi.FaceMatcher(loadedLabeledDescriptors, 0.6);
+                    log(`Synced ${count} students from database.`, 'success');
+                }
+                
+                dbReady = true;
+                checkReadyStatus();
+            }, (error) => {
+                log('Database sync error: ' + error.message, 'error');
+            });
+        }
+
+        // --- 6. WEBCAM & UI LOGIC ---
+        async function startWebcam() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: {} });
+                video.srcObject = stream;
+                
+                video.addEventListener('play', () => {
+                    const displaySize = { width: video.width || 640, height: video.height || 480 };
+                    faceapi.matchDimensions(canvas, displaySize);
+                });
+                
+                checkReadyStatus();
+            } catch (err) {
+                log('Camera access denied.', 'error');
+                statusText.textContent = "Camera Error";
+            }
+        }
+
+        function checkReadyStatus() {
+            if (modelsLoaded && dbReady && video.srcObject) {
+                statusText.textContent = "System Ready";
+                statusText.classList.add('text-green-600');
+                statusLoader.style.display = 'none';
+                registerBtn.disabled = false;
+                startScanBtn.disabled = false;
+            }
+        }
+
+        // --- 7. REGISTER FACE (SAVE TO DB) ---
+        registerBtn.addEventListener('click', async () => {
+            const name = nameInput.value.trim();
+            if (!name) return alert("Please enter a name");
+            
+            // UI Feedback
+            registerBtn.disabled = true;
+            registerBtn.textContent = "Scanning...";
+            
+            try {
+                const detection = await faceapi.detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
+                    .withFaceLandmarks()
+                    .withFaceDescriptor();
+
+                if (detection) {
+                    const userId = auth.currentUser.uid;
+                    // Prepare data for Firestore
+                    // Firestore cannot store Float32Array directly, convert to standard Array
+                    const descriptorArray = Array.from(detection.descriptor);
+                    
+                    await db.collection('artifacts').doc(appId).collection('users').doc(userId).collection('students').add({
+                        name: name,
+                        descriptor: descriptorArray,
+                        registeredAt: firebase.firestore.FieldValue.serverTimestamp()
+                    });
+                    
+                    log(`Saved ${name} to database!`, 'success');
+                    nameInput.value = '';
+                } else {
+                    alert("No face detected! Look at the camera.");
+                }
+            } catch (error) {
+                console.error(error);
+                log("Registration failed.", 'error');
+            } finally {
+                registerBtn.disabled = false;
+                registerBtn.textContent = "Capture Face & Save to DB";
+            }
+        });
+
+        // --- 8. ATTENDANCE SCANNING ---
+        const attendanceSession = new Set(); // Prevent duplicates in one session
+
+        startScanBtn.addEventListener('click', () => {
+            if (!faceMatcher) return alert("Database is empty! Register students first.");
+            
+            startScanBtn.disabled = true;
+            stopScanBtn.disabled = false;
+            registerBtn.disabled = true;
+            statusText.textContent = "Scanning Active";
+            log("Started Attendance Scan...");
+
+            scanInterval = setInterval(async () => {
+                if(video.paused || video.ended) return;
+
+                const displaySize = { width: video.clientWidth, height: video.clientHeight };
+                
+                const detections = await faceapi.detectAllFaces(video, new faceapi.TinyFaceDetectorOptions())
+                    .withFaceLandmarks()
+                    .withFaceDescriptors();
+                
+                const resizedDetections = faceapi.resizeResults(detections, displaySize);
+                canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+
+                resizedDetections.forEach(detection => {
+                    const bestMatch = faceMatcher.findBestMatch(detection.descriptor);
+                    const box = detection.detection.box;
+                    
+                    // Visuals
+                    const drawBox = new faceapi.draw.DrawBox(box, { 
+                        label: bestMatch.toString(),
+                        boxColor: bestMatch.label === 'unknown' ? 'red' : 'green' 
+                    });
+                    drawBox.draw(canvas);
+
+                    // Logic
+                    if (bestMatch.label !== 'unknown' && !attendanceSession.has(bestMatch.label)) {
+                        attendanceSession.add(bestMatch.label);
+                        log(`ATTENDANCE MARKED: ${bestMatch.label}`, 'success');
+                        
+                        // Optional: Here you could write to an 'attendance' collection in DB
+                        // recordAttendanceInDb(bestMatch.label);
+                    }
+                });
+
+            }, 500); // Check every 500ms
+        });
+
+        stopScanBtn.addEventListener('click', () => {
+            clearInterval(scanInterval);
+            canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+            startScanBtn.disabled = false;
+            stopScanBtn.disabled = true;
+            registerBtn.disabled = false;
+            statusText.textContent = "System Ready";
+            log("Scan stopped.");
+        });
+
+        // Run Init
+        initSystem();
+
+    </script>
+</body>
+</html>
